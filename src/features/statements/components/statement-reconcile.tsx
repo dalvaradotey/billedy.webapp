@@ -38,6 +38,7 @@ export function StatementReconcile({ userId, projectId, budgets }: StatementReco
   const [createDrafts, setCreateDrafts] = useState<Record<number, { on: boolean; description: string; budgetId: string }>>({});
   const [fixOn, setFixOn] = useState<Record<string, boolean>>({});
   const [templateOn, setTemplateOn] = useState<Record<string, boolean>>({});
+  const [shiftOn, setShiftOn] = useState<Record<string, boolean>>({});
   const [showMatched, setShowMatched] = useState(false);
 
   const upload = (file: File) => {
@@ -62,6 +63,7 @@ export function StatementReconcile({ userId, projectId, budgets }: StatementReco
       );
       setFixOn(Object.fromEntries(r.amountDiffs.map((d) => [d.tx.id, true])));
       setTemplateOn(Object.fromEntries(r.templateDrift.map((t) => [t.item.id, false])));
+      setShiftOn(Object.fromEntries((r.earlyInstallments ?? []).map((e) => [e.tx.id, true])));
       setShowMatched(false);
     });
   };
@@ -97,9 +99,10 @@ export function StatementReconcile({ userId, projectId, budgets }: StatementReco
       });
     const amountFixes = r.amountDiffs.filter((d) => fixOn[d.tx.id]).map((d) => ({ txId: d.tx.id, amount: Math.abs(d.line.amount) }));
     const templateUpdates = r.templateDrift.filter((t) => templateOn[t.item.id]).map((t) => ({ itemId: t.item.id, amount: t.amount }));
+    const installmentShifts = (r.earlyInstallments ?? []).filter((e) => shiftOn[e.tx.id]).map((e) => e.tx.id);
 
     startTransition(async () => {
-      const result = await applyReconciliation(userId, review.statementId, { reconcileIds, create, amountFixes, templateUpdates });
+      const result = await applyReconciliation(userId, review.statementId, { reconcileIds, create, amountFixes, templateUpdates, installmentShifts });
       if (!result.success) {
         toast.error(result.error);
         return;
@@ -110,6 +113,7 @@ export function StatementReconcile({ userId, projectId, budgets }: StatementReco
         d.created ? `${d.created} creados` : null,
         d.fixed ? `${d.fixed} montos corregidos` : null,
         d.templates ? `${d.templates} ítems de plantilla actualizados` : null,
+        d.shifted ? `${d.shifted} compras en cuotas corridas un mes` : null,
       ].filter(Boolean);
       setDone(parts.join(' · '));
       setReview(null);
@@ -289,6 +293,33 @@ export function StatementReconcile({ userId, projectId, budgets }: StatementReco
                     <p className="text-xs text-muted-foreground">{short(tx.date)}</p>
                   </div>
                   <p className="num shrink-0 text-sm font-extrabold">{money(tx.type === 'income' ? -tx.amount : tx.amount)}</p>
+                </li>
+              ))}
+            </Section>
+          )}
+
+          {/* Cuotas adelantadas: el banco recién las informa (00/N) */}
+          {(review.result.earlyInstallments ?? []).length > 0 && (
+            <Section
+              title="Cuotas que llegan el próximo mes"
+              hint="El banco informa estas compras como cuota 00: la primera recién se cobra en el próximo estado de cuenta. Corre todas sus cuotas un mes."
+            >
+              {review.result.earlyInstallments.map((e) => (
+                <li key={e.tx.id} className="flex items-start gap-3 py-3">
+                  <input
+                    type="checkbox"
+                    checked={shiftOn[e.tx.id] ?? false}
+                    onChange={(ev) => setShiftOn((s) => ({ ...s, [e.tx.id]: ev.target.checked }))}
+                    className="mt-1 h-5 w-5 accent-jade"
+                    aria-label={`Correr un mes ${e.tx.description}`}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-bold">{e.tx.description}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {e.line.description} · en la app vence el {short(e.tx.date)}
+                    </p>
+                  </div>
+                  <p className="num shrink-0 text-sm font-extrabold">{formatCurrency(e.tx.amount)}</p>
                 </li>
               ))}
             </Section>

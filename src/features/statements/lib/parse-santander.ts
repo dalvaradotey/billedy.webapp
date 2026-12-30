@@ -33,6 +33,11 @@ export type ParsedStatement = {
   totalBilled: number;
   minimumPayment: number | null;
   lines: StatementLine[];
+  /**
+   * Compras en cuotas nuevas que el banco informa como cuota 00/N: aún no se
+   * cobran (la 1/N llega en el próximo estado de cuenta) y no suman al total.
+   */
+  upcoming: StatementLine[];
   /** La suma de las líneas cuadra con el total facturado */
   balanced: boolean;
 };
@@ -45,7 +50,7 @@ const dmy = (s: string) => {
 };
 
 /** Columnas que siguen a la descripción y no son parte del comercio */
-const COLUMN = /^(CUOTA COMERCIO|N\/CUOTAS PRECIO|COMPRAS P\.A\.T\.|[\d.,]+ ?%|\$.*|-?[\d.,]+|\d{2}\/\d{2})$/;
+const COLUMN = /^(CUOTA COMERCIO|\d{2} CUOTAS COMERC\w*|N\/CUOTAS PRECIO|COMPRAS P\.A\.T\.|[\d.,]+ ?%|\$.*|-?[\d.,]+|\d{2}\/\d{2})$/;
 const CURRENCY = /^[A-Z]{2}$/;
 
 export function parseSantanderStatement(lines: string[]): ParseStatementResult {
@@ -67,7 +72,9 @@ export function parseSantanderStatement(lines: string[]): ParseStatementResult {
   }
 
   const result: StatementLine[] = [];
+  const upcoming: StatementLine[] = [];
   let inDetail = false;
+  let inUpcoming = false;
   let currentCard = card[1];
   for (const line of lines) {
     if (/^2\.\s?PER[IÍ]ODO ACTUAL/.test(line)) {
@@ -76,6 +83,12 @@ export function parseSantanderStatement(lines: string[]): ParseStatementResult {
     }
     if (/^III\.\s/.test(line)) break;
     if (!inDetail) continue;
+    // «4. INFORMACION COMPRAS EN CUOTAS EN EL PERIODO»: solo informativa
+    if (/^4\.\s?INFORMACI[OÓ]N COMPRAS EN CUOTAS/i.test(line)) {
+      inUpcoming = true;
+      continue;
+    }
+    if (/^\d\.\s/.test(line)) inUpcoming = false;
 
     const cardHeader = line.match(/MOVIMIENTOS TARJETA X{4}-(\d{4})/);
     if (cardHeader) {
@@ -108,15 +121,14 @@ export function parseSantanderStatement(lines: string[]): ParseStatementResult {
           ? 'installment'
           : 'purchase';
 
-    result.push({
-      index: result.length,
-      card: currentCard,
-      date: dmy(dateMatch[1]),
-      description,
-      amount,
-      kind,
-      installment: inst ? { number: parseInt(inst[1], 10), total: parseInt(inst[2], 10) } : null,
-    });
+    const installment = inst ? { number: parseInt(inst[1], 10), total: parseInt(inst[2], 10) } : null;
+    const parsedLine = { card: currentCard, date: dmy(dateMatch[1]), description, amount, kind, installment };
+    // Cuota 00/N: el banco la informa pero todavía no la cobra
+    if (inUpcoming || (installment && installment.number === 0)) {
+      upcoming.push({ index: upcoming.length, ...parsedLine, kind: 'installment' });
+      continue;
+    }
+    result.push({ index: result.length, ...parsedLine });
   }
 
   const totalBilled = parseClp(total[1]);
@@ -134,6 +146,7 @@ export function parseSantanderStatement(lines: string[]): ParseStatementResult {
       totalBilled,
       minimumPayment: minimum ? parseClp(minimum[1]) : null,
       lines: result,
+      upcoming,
       balanced: sum === totalBilled,
     },
   };
