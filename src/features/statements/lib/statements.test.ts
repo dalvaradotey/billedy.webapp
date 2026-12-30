@@ -14,6 +14,8 @@ const LINES = [
   'SANTIAGO  15/03/26  IPHONE  CUOTA COMERCIO  09/36  $ 60.990',
   'MOVIMIENTOS TARJETA XXXX-2222',
   'SANTIAGO  20/09/26  DEVOLUCION COPEC  $ -10.000',
+  '4. INFORMACION COMPRAS EN CUOTAS EN EL PERIODO  $ 13.330',
+  'SANTIAGO  29/08/26  MERPAGO*ESELL  03 CUOTAS COMERC  0,00 %  $ 39.990  $ 39.990  00/03  $ 13.330',
   'III. INFORMACIÓN DE PAGO',
   'SANTIAGO  21/09/26  NO DEBE LEERSE  $ 999',
 ];
@@ -53,6 +55,14 @@ describe('parseSantanderStatement', () => {
 
   it('cuadra el total facturado sin contar los pagos', () => {
     expect(parsed().balanced).toBe(true);
+  });
+
+  it('deja aparte las cuotas 00/N que el banco informa pero aún no cobra', () => {
+    const p = parsed();
+    expect(p.lines.some((l) => l.description.includes('ESELL'))).toBe(false);
+    expect(p.upcoming).toEqual([
+      expect.objectContaining({ description: 'MERPAGO*ESELL', amount: 13_330, kind: 'installment', installment: { number: 0, total: 3 } }),
+    ]);
   });
 
   it('rechaza un PDF que no es estado de cuenta', () => {
@@ -107,6 +117,19 @@ describe('matchStatement', () => {
     expect(r.missing).toEqual([]);
     expect(r.extra.map((t) => t.id)).toEqual(['extra']);
     expect(r.templateDrift).toEqual([{ item: { id: 't1', description: 'Copec', amount: 25_000 }, amount: 30_000, line: expect.anything() }]);
+  });
+
+  it('propone correr un mes la compra cuya cuota 1/N quedó en este pago', () => {
+    const txs = [
+      // Fechada para el pago de este estado; el banco la informa como 00/03
+      tx({ id: 'cuchillo1', description: 'Regalo cuchillo - Cuota 1/3', amount: 13_330, date: '2026-10-05', isInstallment: true }),
+    ];
+    const r = matchStatement(parsed(), txs, [], []);
+    expect(r.earlyInstallments.map((e) => e.tx.id)).toEqual(['cuchillo1']);
+
+    // Si ya está en el mes correcto, no hay nada que correr
+    const ok = matchStatement(parsed(), [{ ...txs[0], date: '2026-11-05' }], [], []);
+    expect(ok.earlyInstallments).toEqual([]);
   });
 
   it('sugiere datos de un alias conocido para lo que falta en la app', () => {

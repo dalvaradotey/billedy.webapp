@@ -3,7 +3,7 @@
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '@/lib/db';
-import { accounts, cardStatements, merchantAliases, templateItems, transactions } from '@/lib/db/schema';
+import { accounts, cardPurchases, cardStatements, merchantAliases, templateItems, transactions } from '@/lib/db/schema';
 import { invalidateRelatedCache } from '@/lib/cache';
 import { isSessionUser, UNAUTHORIZED_ERROR } from '@/lib/auth/guards';
 import { NO_PROJECT_ACCESS, projectRefsError, verifyProjectWriteAccess } from '@/lib/auth/project-access';
@@ -170,10 +170,13 @@ const applyReconciliationSchema = z.object({
   amountFixes: z.array(z.object({ txId: z.string().uuid(), amount: z.number() })),
   /** Actualizar el monto de un ítem de plantilla */
   templateUpdates: z.array(z.object({ itemId: z.string().uuid(), amount: z.number() })),
+  /** Cuotas 1/N adelantadas (id del movimiento): su compra se corre un mes completa */
+  installmentShifts: z.array(z.string().uuid()).default([]),
 });
 
 /** `nature` llega como texto desde la sugerencia del cruce; el schema lo valida */
-export type ApplyReconciliationInput = Omit<z.input<typeof applyReconciliationSchema>, 'create'> & {
+export type ApplyReconciliationInput = Omit<z.input<typeof applyReconciliationSchema>, 'create' | 'installmentShifts'> & {
+  installmentShifts?: string[];
   create: (Omit<z.input<typeof applyReconciliationSchema>['create'][number], 'nature'> & { nature: string })[];
 };
 
@@ -185,7 +188,7 @@ export async function applyReconciliation(
   userId: string,
   statementId: string,
   rawInput: ApplyReconciliationInput
-): Promise<ActionResult<{ reconciled: number; created: number; fixed: number; templates: number }>> {
+): Promise<ActionResult<{ reconciled: number; created: number; fixed: number; templates: number; shifted: number }>> {
   if (!(await isSessionUser(userId))) return { success: false, error: UNAUTHORIZED_ERROR };
 
   const parsedInput = applyReconciliationSchema.safeParse(rawInput);
@@ -216,7 +219,33 @@ export async function applyReconciliation(
     return new Set(rows.map((r) => r.id));
   };
 
-  const allowed = await ownIds([...input.reconcileIds, ...input.amountFixes.map((f) => f.txId)]);
+  const allowed = await ownIds([...input.reconcileIds, ...input.amountFixes.map((f) => f.txId), ...input.installmentShifts]);
+
+  // Compras en cuotas cuya primera cuota quedó un mes antes de lo que cobra el banco:
+  // se corren todas sus cuotas (y la fecha del primer cargo) un mes
+  let shifted = 0;
+  const shiftTxIds = input.installmentShifts.filter((id) => allowed.has(id));
+  if (shiftTxIds.length) {
+    const purchaseRows = await db
+      .selectDistinct({ id: transactions.cardPurchaseId })
+      .from(transactions)
+      .where(and(inArray(transactions.id, shiftTxIds), eq(transactions.projectId, projectId)));
+    const purchaseIds = purchaseRows.map((r) => r.id).filter((id): id is string => id != null);
+    if (purchaseIds.length) {
+      await db.transaction(async (tx) => {
+        await tx
+          .update(transactions)
+          .set({ date: sql`(${transactions.date} + interval '1 month')::date`, updatedAt: new Date() })
+          .where(and(inArray(transactions.cardPurchaseId, purchaseIds), eq(transactions.projectId, projectId), eq(transactions.accountId, accountId)));
+        const rows = await tx
+          .update(cardPurchases)
+          .set({ firstChargeDate: sql`(${cardPurchases.firstChargeDate} + interval '1 month')::date`, updatedAt: new Date() })
+          .where(and(inArray(cardPurchases.id, purchaseIds), eq(cardPurchases.projectId, projectId), eq(cardPurchases.accountId, accountId)))
+          .returning({ id: cardPurchases.id });
+        shifted = rows.length;
+      });
+    }
+  }
 
   let fixed = 0;
   for (const fix of input.amountFixes) {
@@ -338,6 +367,7 @@ export async function applyReconciliation(
 
   invalidateRelatedCache('transactions');
   if (templates) invalidateRelatedCache('templates');
+  if (shifted) invalidateRelatedCache('cardPurchases');
 
-  return { success: true, data: { reconciled: reconcileIds.length, created: createdIds.length, fixed, templates } };
+  return { success: true, data: { reconciled: reconcileIds.length, created: createdIds.length, fixed, templates, shifted } };
 }

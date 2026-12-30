@@ -40,6 +40,8 @@ export type MatchedLine = { line: StatementLine; tx: AppTransaction; dateGap: nu
 export type AmountDiff = { line: StatementLine; tx: AppTransaction };
 export type MissingLine = { line: StatementLine; suggestion: Omit<Alias, 'key'> | null };
 export type TemplateDrift = { item: TemplateItemRef; amount: number; line: StatementLine };
+/** Cuota 1/N que la app cobra en este pago, pero el banco la informa como 00/N (llega el próximo) */
+export type EarlyInstallment = { line: StatementLine; tx: AppTransaction };
 
 export type MatchResult = {
   matched: MatchedLine[];
@@ -48,9 +50,13 @@ export type MatchResult = {
   /** Movimientos del período en la app que no aparecen en el estado de cuenta */
   extra: AppTransaction[];
   templateDrift: TemplateDrift[];
+  /** Compras en cuotas a correr un mes (su primera cuota quedó en este pago) */
+  earlyInstallments: EarlyInstallment[];
 };
 
 const MAX_DATE_GAP = 4;
+/** Igual que en cycle-buckets: las cuotas de un estado se fechan hasta 16 días después del cierre */
+const INSTALLMENT_WINDOW_DAYS = 16;
 const days = (a: string, b: string) => Math.round((Date.parse(a) - Date.parse(b)) / 86_400_000);
 
 /** "COPEC 20215" → "copec"; "DROPBOX*N9P7Q6VC" → "dropbox"; "MP *MELIMAS" → "melimas" */
@@ -178,5 +184,24 @@ export function matchStatement(
     }
   }
 
-  return { matched, amountDiffs, missing, extra, templateDrift };
+  // Cuotas adelantadas: la 1/N de una compra que el banco recién informa (00/N)
+  // quedó fechada en la ventana de este pago (después del cierre, hasta 16 días)
+  const windowEnd = new Date(Date.parse(statement.statementDate) + INSTALLMENT_WINDOW_DAYS * 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+  const earlyInstallments: EarlyInstallment[] = [];
+  for (const line of statement.upcoming ?? []) {
+    const tx = txs.find((t) => {
+      if (used.has(t.id) || !t.isInstallment || t.type !== 'expense' || t.amount !== line.amount) return false;
+      if (t.date > windowEnd) return false;
+      const n = installmentNumber(t.description);
+      return n != null && n.number === 1 && (!line.installment || n.total === line.installment.total);
+    });
+    if (tx) {
+      used.add(tx.id);
+      earlyInstallments.push({ line, tx });
+    }
+  }
+
+  return { matched, amountDiffs, missing, extra, templateDrift, earlyInstallments };
 }
